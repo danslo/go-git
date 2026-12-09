@@ -277,8 +277,9 @@ func (s *ObjectStorage) requireIndex() error {
 
 // Reindex re-populates s.index from disk and atomically swaps the
 // freshly-loaded map and packs slice in, so the next read is a
-// hot-cache hit. Call when the on-disk pack inventory has changed
-// externally.
+// hot-cache hit. A lookup that misses does the same by itself when
+// the on-disk pack inventory has changed externally; call Reindex to
+// pick up such a change ahead of the lookups.
 //
 // Concurrent Reindex calls coalesce through indexSF on reindexSFKey:
 // one goroutine performs populateIndex and the swap, the rest block
@@ -318,6 +319,60 @@ func (s *ObjectStorage) Reindex() error {
 		return nil, nil
 	})
 	return err
+}
+
+// lookupRepacked runs lookup and, when it misses or finds the pack the object
+// is indexed in deleted, while the packs on disk are no longer the ones
+// indexed, reindexes and runs it again. Another process, such as git gc or
+// git fetch, may have packed the object meanwhile: git rescans its packs too
+// before it reports an object missing, and skips a pack deleted since it was
+// indexed. Under ExclusiveAccess nothing else changes the packs, so a miss
+// stands.
+//
+// A failure to list or index the packs leaves the miss as it was, the way
+// git skips the packs it can't load.
+func lookupRepacked[T any](s *ObjectStorage, lookup func() (T, error)) (T, error) {
+	v, err := lookup()
+	if !errors.Is(err, plumbing.ErrObjectNotFound) && !errors.Is(err, dotgit.ErrPackfileNotFound) {
+		return v, err
+	}
+	if s.options.ExclusiveAccess {
+		return v, err
+	}
+
+	changed, cerr := s.packsChanged()
+	if cerr != nil {
+		return v, err
+	}
+	if !changed {
+		return v, err
+	}
+	if rerr := s.Reindex(); rerr != nil {
+		return v, err
+	}
+
+	return lookup()
+}
+
+// packsChanged reports whether the packs on disk differ from the indexed ones.
+func (s *ObjectStorage) packsChanged() (bool, error) {
+	packs, err := s.dir.ObjectPacks()
+	if err != nil {
+		return false, err
+	}
+
+	s.muI.RLock()
+	defer s.muI.RUnlock()
+	if len(packs) != len(s.index) {
+		return true, nil
+	}
+	for _, h := range packs {
+		if _, ok := s.index[h]; !ok {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 // populateIndex loads every pack's idx in parallel and returns the
@@ -546,6 +601,9 @@ func (s *ObjectStorage) LazyWriter() (w io.WriteCloser, wh func(typ plumbing.Obj
 
 // HasEncodedObject returns nil if the object exists, without actually
 // reading the object data from storage.
+//
+// Like git's existence check, it does not look for new packs on a miss, so
+// that probing for objects that are expected to be missing stays cheap.
 func (s *ObjectStorage) HasEncodedObject(h plumbing.Hash) (err error) {
 	// Pack-membership-first when the index is healthy: a hit on
 	// the in-memory fanout shortcut avoids a loose Stat. If the
@@ -619,7 +677,9 @@ const maxExternalBases = 8
 // without inflating either, wherever the base is stored.
 func (s *ObjectStorage) EncodedObjectType(h plumbing.Hash) (plumbing.ObjectType, error) {
 	for range maxExternalBases + 1 {
-		typ, err := s.encodedObjectType(h)
+		typ, err := lookupRepacked(s, func() (plumbing.ObjectType, error) {
+			return s.encodedObjectType(h)
+		})
 		var ext *packfile.ExternalBaseError
 		if !errors.As(err, &ext) {
 			return typ, err
@@ -687,7 +747,13 @@ func (s *ObjectStorage) packfile(idx idxfile.Index, pack plumbing.Hash) (*packfi
 
 // EncodedObjectSize returns the plaintext size of the given object,
 // without actually reading the full object data from storage.
-func (s *ObjectStorage) EncodedObjectSize(h plumbing.Hash) (size int64, err error) {
+func (s *ObjectStorage) EncodedObjectSize(h plumbing.Hash) (int64, error) {
+	return lookupRepacked(s, func() (int64, error) {
+		return s.encodedObjectSize(h)
+	})
+}
+
+func (s *ObjectStorage) encodedObjectSize(h plumbing.Hash) (size int64, err error) {
 	// Pack-membership-first when the index is healthy: a single
 	// in-memory fanout probe routes packed reads through the pack
 	// reader and skips the loose Stat. If the index fails to load
@@ -736,6 +802,12 @@ func (s *ObjectStorage) EncodedObjectSize(h plumbing.Hash) (size int64, err erro
 // EncodedObject returns the object with the given hash, by searching for it in
 // the packfile and the git object directories.
 func (s *ObjectStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
+	return lookupRepacked(s, func() (plumbing.EncodedObject, error) {
+		return s.encodedObject(t, h)
+	})
+}
+
+func (s *ObjectStorage) encodedObject(t plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
 	var obj plumbing.EncodedObject
 	var err error
 
@@ -788,6 +860,12 @@ func (s *ObjectStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash) (p
 // DeltaObject returns the object with the given hash, by searching for
 // it in the packfile and the git object directories.
 func (s *ObjectStorage) DeltaObject(t plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
+	return lookupRepacked(s, func() (plumbing.EncodedObject, error) {
+		return s.deltaObject(t, h)
+	})
+}
+
+func (s *ObjectStorage) deltaObject(t plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
 	obj, err := s.getFromUnpacked(h)
 	if errors.Is(err, plumbing.ErrObjectNotFound) {
 		obj, err = s.getFromPackfile(h, true)

@@ -512,9 +512,9 @@ func copyFile(fs billy.Filesystem, dstFilename string, srcFile billy.File) error
 	return err
 }
 
-// TestPackfileReindex tests that externally-added packfiles are considered by go-git
-// after calling the Reindex method
-func (s *FsSuite) TestPackfileReindex() {
+// TestPackfileAddedExternally tests that externally-added packfiles are
+// considered by go-git without calling the Reindex method
+func (s *FsSuite) TestPackfileAddedExternally() {
 	// obtain a standalone packfile that is not part of any other repository
 	// in the fixtures:
 	packFixture := fixtures.ByTag("packfile").ByTag("standalone").One()
@@ -539,13 +539,7 @@ func (s *FsSuite) TestPackfileReindex() {
 		s.Require().NoError(copyFile(fs, filepath.Join("objects", "pack", fmt.Sprintf("pack-%s.pack", packFilename)), packFile))
 		s.Require().NoError(copyFile(fs, filepath.Join("objects", "pack", fmt.Sprintf("pack-%s.idx", packFilename)), idxFile))
 
-		// check that we cannot still retrieve the test object
-		_, err = storer.EncodedObject(plumbing.CommitObject, testObjectHash)
-		s.ErrorIs(err, plumbing.ErrObjectNotFound)
-
-		storer.Reindex() // actually reindex
-
-		// Now check that the test object can be retrieved
+		// check that the test object can be retrieved
 		_, err = storer.EncodedObject(plumbing.CommitObject, testObjectHash)
 		s.Require().NoError(err)
 	}
