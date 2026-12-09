@@ -70,7 +70,7 @@ func (r *objectsRepo) requireFound(t *testing.T, h plumbing.Hash) {
 	typ, err := r.storer.EncodedObjectType(h)
 	require.NoError(t, err, "EncodedObjectType")
 	require.Equal(t, plumbing.CommitObject, typ)
-	_, err = r.storer.DeltaObject(plumbing.CommitObject, h)
+	_, err = r.storer.DeltaObject(plumbing.AnyObject, h)
 	require.NoError(t, err, "DeltaObject")
 }
 
@@ -90,4 +90,24 @@ func TestObjectsPackedByGit(t *testing.T) {
 	require.Len(t, r.packs(t), 1)
 
 	r.requireFound(t, packed)
+}
+
+// Objects git moves to a new pack, deleting the pack they were indexed in,
+// as git gc or git repack -a -d do, are found in the new pack.
+func TestObjectsRepackedByGit(t *testing.T) {
+	t.Parallel()
+	r := newObjectsRepo(t)
+
+	moved := r.commit(t, "moved to a new pack")
+	r.git(t, "repack", "-d", "-q")
+	require.NoError(t, r.storer.Reindex())
+	old := r.packs(t)
+	require.Len(t, old, 1)
+
+	added := r.commit(t, "added to the new pack")
+	r.git(t, "repack", "-a", "-d", "-q")
+	require.NoFileExists(t, old[0])
+
+	r.requireFound(t, moved)
+	r.requireFound(t, added)
 }

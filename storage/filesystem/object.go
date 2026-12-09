@@ -321,17 +321,19 @@ func (s *ObjectStorage) Reindex() error {
 	return err
 }
 
-// lookupRepacked runs lookup and, when it misses while the packs on disk are
-// no longer the ones indexed, reindexes and runs it again. Another process,
-// such as git gc or git fetch, may have packed the object meanwhile: git
-// rescans its packs too before it reports an object missing. Under
-// ExclusiveAccess nothing else changes the packs, so a miss stands.
+// lookupRepacked runs lookup and, when it misses or finds the pack the object
+// is indexed in deleted, while the packs on disk are no longer the ones
+// indexed, reindexes and runs it again. Another process, such as git gc or
+// git fetch, may have packed the object meanwhile: git rescans its packs too
+// before it reports an object missing, and skips a pack deleted since it was
+// indexed. Under ExclusiveAccess nothing else changes the packs, so a miss
+// stands.
 //
 // A failure to list or index the packs leaves the miss as it was, the way
 // git skips the packs it can't load.
 func lookupRepacked[T any](s *ObjectStorage, lookup func() (T, error)) (T, error) {
 	v, err := lookup()
-	if !errors.Is(err, plumbing.ErrObjectNotFound) {
+	if !errors.Is(err, plumbing.ErrObjectNotFound) && !errors.Is(err, dotgit.ErrPackfileNotFound) {
 		return v, err
 	}
 	if s.options.ExclusiveAccess {
