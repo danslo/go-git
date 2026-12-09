@@ -464,7 +464,21 @@ func (w *Worktree) reset(opts *ResetOptions) error {
 	if err := w.removeTrackedDeletions(trackedChanges, opts.Files); err != nil {
 		return err
 	}
-	return w.resetWorktreeToTree(cfg, t, idx, opts.Files)
+	if opts.Mode != KeepReset {
+		return w.resetWorktreeToTree(cfg, t, idx, opts.Files, nil)
+	}
+
+	// Like git reset --keep, a keep reset overwrites only the files that
+	// differ between HEAD and the target. Local changes to the others stay
+	// on disk, although the index no longer stages them.
+	overwrite := make(map[string]struct{}, len(trackedChanges))
+	for _, ch := range trackedChanges {
+		if ch.To == nil {
+			continue
+		}
+		overwrite[ch.To.String()] = struct{}{}
+	}
+	return w.resetWorktreeToTree(cfg, t, idx, opts.Files, overwrite)
 }
 
 // treeContainsDirs checks if the given tree contains all the directories.
@@ -823,8 +837,11 @@ func (w *Worktree) storedEntries() (map[string]*index.Entry, error) {
 //
 // Untracked paths absent from the target are preserved. SkipWorktree entries
 // are removed separately because they are excluded from the worktree diff.
-// A nonempty files slice restricts updates to the selected paths.
-func (w *Worktree) resetWorktreeToTree(cfg *config.Config, toTree *object.Tree, idx *index.Index, files []string) error {
+// A nonempty files slice restricts updates to the selected paths. When
+// overwrite is non-nil, a file whose content on disk differs from idx is
+// only written if overwrite holds it; files missing from disk are always
+// written.
+func (w *Worktree) resetWorktreeToTree(cfg *config.Config, toTree *object.Tree, idx *index.Index, files []string, overwrite map[string]struct{}) error {
 	filesMap := buildFilePathMap(files)
 
 	fs, closeFS := w.reusableRootFS()
@@ -867,6 +884,11 @@ func (w *Worktree) resetWorktreeToTree(cfg *config.Config, toTree *object.Tree, 
 		if len(files) > 0 {
 			file := ch.To.String()
 			if !inFiles(filesMap, file) {
+				continue
+			}
+		}
+		if a == merkletrie.Modify && overwrite != nil {
+			if _, ok := overwrite[ch.To.String()]; !ok {
 				continue
 			}
 		}

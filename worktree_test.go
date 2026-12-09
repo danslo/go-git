@@ -2055,6 +2055,54 @@ func (s *WorktreeSuite) TestResetKeepUntrackedPreserved() {
 	s.NoError(statErr, "untracked file was deleted by KeepReset")
 }
 
+// TestResetKeepPreservesLocalChanges verifies that KeepReset only writes the
+// files that differ between HEAD and the target. Like git reset --keep, it
+// resets the index of the other files but keeps their content on disk, so
+// a staged change becomes unstaged and an unstaged one stays.
+func (s *WorktreeSuite) TestResetKeepPreservesLocalChanges() {
+	r, err := PlainInit(filepath.Join(s.T().TempDir(), "repo"), false)
+	s.Require().NoError(err)
+	defer func() { _ = r.Close() }()
+	w, err := r.Worktree()
+	s.Require().NoError(err)
+
+	CommitNewFile(s.T(), r, "unstaged.txt")
+	CommitNewFile(s.T(), r, "staged.txt")
+	commitA := CommitNewFile(s.T(), r, "tracked.txt")
+	s.Require().NoError(util.WriteFile(w.filesystem, "tracked.txt", []byte("version B"), 0o644))
+	_, err = w.Add("tracked.txt")
+	s.Require().NoError(err)
+	commitB, err := w.Commit("second", &CommitOptions{Author: defaultSignature()})
+	s.Require().NoError(err)
+	s.Require().NoError(w.Reset(&ResetOptions{Mode: HardReset, Commit: commitA}))
+
+	s.Require().NoError(util.WriteFile(w.filesystem, "unstaged.txt", []byte("unstaged change"), 0o644))
+	s.Require().NoError(util.WriteFile(w.filesystem, "staged.txt", []byte("staged change"), 0o644))
+	_, err = w.Add("staged.txt")
+	s.Require().NoError(err)
+
+	s.Require().NoError(w.Reset(&ResetOptions{Mode: KeepReset, Commit: commitB}))
+
+	head, err := r.Head()
+	s.Require().NoError(err)
+	s.Equal(commitB, head.Hash())
+	for name, want := range map[string]string{
+		"tracked.txt":  "version B",
+		"unstaged.txt": "unstaged change",
+		"staged.txt":   "staged change",
+	} {
+		got, err := util.ReadFile(w.filesystem, name)
+		s.Require().NoError(err)
+		s.Equal(want, string(got), name)
+	}
+
+	status, err := w.Status()
+	s.Require().NoError(err)
+	s.Equal(&FileStatus{Staging: Unmodified, Worktree: Modified}, status.File("unstaged.txt"))
+	s.Equal(&FileStatus{Staging: Unmodified, Worktree: Modified}, status.File("staged.txt"))
+	s.NotContains(status, "tracked.txt")
+}
+
 // TestResetKeepSparselyUntracked verifies that KeepReset with SparseDirs
 // removes tracked files outside the new sparse set from disk, writes files
 // in the new sparse set, and preserves untracked files in the removed dirs —
